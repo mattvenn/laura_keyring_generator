@@ -21,6 +21,7 @@ import numpy as np
 import trimesh
 import trimesh.boolean
 import trimesh.creation
+from trimesh.creation import triangulate_polygon as _tri_poly
 from shapely.affinity import scale as sa_scale, translate as sa_translate
 from shapely.geometry import MultiPolygon, Point, Polygon
 from shapely.geometry import box as sbox
@@ -135,15 +136,72 @@ def _extrude_beveled(shape: Polygon, height: float, bevel: float, n_pts: int = 1
         faces += [[n+i,    n+j,    2*n+j],  [n+i,    2*n+j,  2*n+i]]   # middle wall
         faces += [[2*n+i,  2*n+j,  3*n+j],  [2*n+i,  3*n+j,  3*n+i]]  # top bevel wall
 
-    for i in range(1, n - 1):          # bottom cap — normal points −Z
-        faces.append([0, i + 1, i])
-    base = 3 * n
-    for i in range(1, n - 1):          # top cap — normal points +Z
-        faces.append([base, base + i, base + i + 1])
+    # Earcut caps — correct for any polygon shape (convex or non-convex).
+    # The global winding flip below converts the earcut CCW triangles so that:
+    #   bottom cap → CW → downward normal (outward for a bottom face)
+    #   top cap    → CCW → upward normal (outward for a top face)
+    # We pre-flip the top cap faces so the global flip restores them to CCW.
+    cap_v, cap_f = _tri_poly(Polygon(inner_pts.tolist()), engine='earcut')
+    diff_sq = ((cap_v[:, np.newaxis, :] - inner_pts[np.newaxis, :, :]) ** 2).sum(axis=2)
+    nn = np.argmin(diff_sq, axis=1)  # earcut vertex → A/D ring index
+    for cf in cap_f:
+        g = nn[cf]
+        faces.append([int(g[0]), int(g[1]), int(g[2])])           # bottom: earcut order
+        gd = g + 3 * n
+        faces.append([int(gd[0]), int(gd[2]), int(gd[1])])        # top: pre-flipped
 
     f = np.array(faces, dtype=np.int64)
-    f[:, [1, 2]] = f[:, [2, 1]]   # flip all windings → outward normals
+    f[:, [1, 2]] = f[:, [2, 1]]   # global flip → outward normals on all faces
     return trimesh.Trimesh(vertices=verts, faces=f, process=True)
+
+
+def _bevel_hole_cutter(circle: Polygon, height: float, bevel: float, n_pts: int = 64) -> trimesh.Trimesh:
+    """
+    Solid cylinder that widens by bevel mm at each end.  Subtract from a solid
+    to create a countersunk (bevelled) through-hole.
+
+    Cross-section by height:
+      Z = 0        →  radius + bevel  (wide entry)
+      Z = bevel    →  radius          (normal)
+      Z = ht-bevel →  radius          (normal)
+      Z = height   →  radius + bevel  (wide exit)
+    """
+    if bevel <= 0 or 2 * bevel >= height:
+        return _extrude(circle, height)
+    big = circle.buffer(bevel)
+    n, ht, bv = n_pts, height, bevel
+    big_pts    = _resample_ring(big.exterior.coords, n)
+    normal_pts = _resample_ring(circle.exterior.coords, n)
+
+    # A: big at Z=0 · B: normal at Z=bv · C: normal at Z=ht-bv · D: big at Z=ht
+    A = np.column_stack([big_pts,    np.zeros(n)])
+    B = np.column_stack([normal_pts, np.full(n, bv)])
+    C = np.column_stack([normal_pts, np.full(n, ht - bv)])
+    D = np.column_stack([big_pts,    np.full(n, ht)])
+    verts = np.vstack([A, B, C, D])
+
+    faces = []
+    for i in range(n):
+        j = (i + 1) % n
+        faces += [[i,      j,      n+j],    [i,      n+j,    n+i]]
+        faces += [[n+i,    n+j,    2*n+j],  [n+i,    2*n+j,  2*n+i]]
+        faces += [[2*n+i,  2*n+j,  3*n+j],  [2*n+i,  3*n+j,  3*n+i]]
+
+    cap_v, cap_f = _tri_poly(Polygon(big_pts.tolist()), engine='earcut')
+    diff_sq = ((cap_v[:, np.newaxis, :] - big_pts[np.newaxis, :, :]) ** 2).sum(axis=2)
+    nn = np.argmin(diff_sq, axis=1)
+    for cf in cap_f:
+        g = nn[cf]
+        faces.append([int(g[0]), int(g[1]), int(g[2])])
+        gd = g + 3 * n
+        faces.append([int(gd[0]), int(gd[2]), int(gd[1])])
+
+    f = np.array(faces, dtype=np.int64)
+    f[:, [1, 2]] = f[:, [2, 1]]
+    mesh = trimesh.Trimesh(vertices=verts, faces=f, process=True)
+    if mesh.volume < 0:
+        mesh.invert()
+    return mesh
 
 
 # ── layout (simple typographic advance widths) ────────────────────────────────
@@ -214,18 +272,20 @@ def build_keyring(glyphs, offsets, cfg, scale):
         meshes.append(m)
 
     # ── star ───────────────────────────────────────────────────────────────────
-    star = make_star(s_or, s_ir, s_hd, s_rnd)
-    sb   = star.bounds                          # (minx, miny, maxx, maxy) at origin
-    cy   = (blk_y0 + blk_y1) / 2               # vertical centre of the block
+    # Build star without hole so we can bevel the exterior, then subtract a
+    # bevelled hole cutter for chamfered edges on both perimeter and through-hole.
+    star_no_hole = make_star(s_or, s_ir, 0.0, s_rnd)
+    sb  = star_no_hole.bounds
+    cy  = (blk_y0 + blk_y1) / 2
+    cx  = (blk_x0 + 2.0 - sb[2]) if side == "left" else (blk_x1 - 2.0 - sb[0])
+    star_z = bt + s_hab
 
-    if side == "left":
-        # Right-most star extent sits 2 mm inside the left block edge
-        cx = blk_x0 + 2.0 - sb[2]
-    else:
-        cx = blk_x1 - 2.0 - sb[0]
-
-    star_placed = sa_translate(star, xoff=cx, yoff=cy)
-    meshes.append(_extrude(star_placed, bt + s_hab))
+    star_placed = sa_translate(star_no_hole, xoff=cx, yoff=cy)
+    star_solid  = _extrude_beveled(star_placed, star_z, bv)
+    hole_circle = Point(cx, cy).buffer(s_hd / 2, resolution=48)
+    hole_cutter = _bevel_hole_cutter(hole_circle, star_z, bv)
+    star_mesh   = trimesh.boolean.difference([star_solid, hole_cutter], engine="manifold")
+    meshes.append(star_mesh)
 
     # ── boolean union ──────────────────────────────────────────────────────────
     print(f"    Unioning {len(meshes)} mesh(es)…")

@@ -3,3 +3,4 @@ shapely
 numpy
 trimesh
 manifold3d
+mapbox-earcut
