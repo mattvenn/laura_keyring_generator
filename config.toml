@@ -1,0 +1,32 @@
+# ──────────────────────────────────────────────────
+# Keyring generator configuration
+# All dimensions in mm unless noted.
+# ──────────────────────────────────────────────────
+
+[font]
+# Path to the .ttf file your daughter picks.
+path = "/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf"
+# Height of a capital letter in the final print.
+cap_height_mm = 12.0
+
+[block]
+# The flat tablet that holds the letters together.
+thickness_mm   = 4.0    # Z height of the base block
+border_mm      = 2.0    # gap between letter ink edge and block edge, on all sides
+corner_radius_mm = 2.5  # rounding radius on the block corners
+bevel_mm       = 0.25   # 45° chamfer on top and bottom edges of the block
+
+[letters]
+# Letters sit on top of the block and extrude upward.
+extrusion_mm = 2.0      # how far letters stand proud of the block
+
+[star]
+# 5-pointed star keyring attachment.
+outer_radius_mm      = 13.0   # tip-to-centre distance
+hole_diameter_mm     = 5.0   # through-hole for the keyring wire
+corner_rounding_mm   = 1.3   # how gently the star tips and valleys are rounded
+height_above_block_mm = 0.5  # star Z = block thickness + this value
+side                 = "left"  # "left" or "right"
+
+[output]
+directory = "./output"

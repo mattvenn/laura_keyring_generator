@@ -1,0 +1,5 @@
+fonttools
+shapely
+numpy
+trimesh
+manifold3d
